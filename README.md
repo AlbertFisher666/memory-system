@@ -1,0 +1,68 @@
+# memory-system
+
+A low-level, unified memory management system in C++.
+
+The whole system lives in a single file, MemorySystem.cpp, in the
+namespace memsys. It combines several allocators and data structures
+into one coherent toolkit:
+
+- Arena          - a raw contiguous memory region
+- BlockHeader    - metadata for each memory block
+- FreeList       - first-fit allocator with coalescing
+- SlabAllocator  - multiple size classes for small objects
+- ObjectPool     - typed pools with automatic return
+- RingBuffer     - circular buffer for logs and events
+- MemorySystem   - facade that ties everything together
+
+The system is designed for low-level control:
+
+- Manual alignment
+- Explicit destructor calls
+- Raw byte manipulation
+- Custom metadata headers
+
+## Requirements
+
+- A C++17 compiler (g++ or clang++)
+- make (optional, for the Makefile)
+
+## Self-test
+
+MemorySystem.cpp contains a built-in self-test that is compiled only
+when MEMORY_SYSTEM_SELF_TEST is defined.
+
+    make test
+
+This builds memsys_test and runs it. Without the define, the file is
+a pure library with no main().
+
+## Using in Your Own Project
+
+    #include "MemorySystem.cpp"
+
+    using namespace memsys;
+
+    // ... use MemorySystem, Arena, FreeList, etc.
+
+Compile with:
+
+    g++ -std=c++17 -O2 my_program.cpp -o my_program
+
+## Relation to vfs-memsys
+
+This library is used by the vfs-memsys project as its allocator
+layer. The header vfs_memsys.hpp in that project includes
+MemorySystem.cpp from this repository.
+
+## Project Layout
+
+    MemorySystem.cpp    the whole library in one file
+    Makefile            builds and runs the self-test
+    README.md           this document
+    LICENSE             MIT license text
+
+## License
+
+This project is released under the MIT License. See LICENSE for details.
+
+Copyright (c) 2026 Albert Ghosting Frangle (Albert Fisher)
