@@ -56,13 +56,16 @@ MemorySystem.cpp from this repository.
 
 ## Project Layout
 
-    MemorySystem.cpp    the whole library in one file
-    Makefile            builds and runs the self-test
-    README.md           this document
-    LICENSE             MIT license text
+    MemorySystem.cpp            the whole library in one file
+    Makefile                    builds and runs the self-test
+    README.md                   this document
+    LICENSE                     MIT license text
+    .github/workflows/ci.yml    build + self-test on push (CI)
+
+## Version
+
+v1.0.1 - after cosmetic refactor (ASCII comments, CI). Logic unchanged from v1.0.
 
 ## License
 
 This project is released under the MIT License. See LICENSE for details.
-
-Copyright (c) 2026 Albert Ghosting Frangle (Albert Fisher)
