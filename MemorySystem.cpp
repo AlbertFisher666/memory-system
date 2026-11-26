@@ -5,13 +5,13 @@
 // This file combines several allocators and data structures
 // into a single coherent system:
 //
-//   1. Arena          — a raw contiguous memory region
-//   2. BlockHeader    — metadata for each memory block
-//   3. FreeList       — first-fit allocator with coalescing
-//   4. SlabAllocator  — multiple size classes for small objects
-//   5. ObjectPool     — typed pools with automatic return
-//   6. RingBuffer     — circular buffer for logs/events
-//   7. MemorySystem   — facade that ties everything together
+//   1. Arena          -- a raw contiguous memory region
+//   2. BlockHeader    -- metadata for each memory block
+//   3. FreeList       -- first-fit allocator with coalescing
+//   4. SlabAllocator  -- multiple size classes for small objects
+//   5. ObjectPool     -- typed pools with automatic return
+//   6. RingBuffer     -- circular buffer for logs/events
+//   7. MemorySystem   -- facade that ties everything together
 //
 // The system is designed for low-level control:
 //   - Manual alignment
@@ -559,9 +559,9 @@ struct LogEntry {
 // MemorySystem: the unified facade.
 //
 // Template parameters:
-//   ObjectT    — type stored in the ObjectPool
-//   ObjectN    — capacity of the ObjectPool
-//   LogN       — capacity of the log ring buffer
+//   ObjectT    -- type stored in the ObjectPool
+//   ObjectN    -- capacity of the ObjectPool
+//   LogN       -- capacity of the log ring buffer
 //
 // The system owns:
 //   - One Arena for raw memory
