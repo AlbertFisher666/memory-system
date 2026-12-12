@@ -59,7 +59,7 @@ MemorySystem.cpp from this repository.
     MemorySystem.cpp            the whole library in one file
     Makefile                    builds and runs the self-test
     README.md                   this document
-    LICENSE                     MIT license text
+    LICENSE                     GPLv3 license text
     .github/workflows/ci.yml    build + self-test on push (CI)
 
 ## Version
@@ -68,4 +68,6 @@ v1.0.1 - after cosmetic refactor (ASCII comments, CI). Logic unchanged from v1.0
 
 ## License
 
-This project is released under the MIT License. See LICENSE for details.
+This project is licensed under the **GNU General Public License v3.0 (GPLv3)**.
+
+**Note on prior versions:** Versions of this project released prior to this change were licensed under the MIT License. The rights granted for those prior versions under the MIT License remain in effect and cannot be revoked. Only new versions released under GPLv3 are subject to GPLv3 terms.
