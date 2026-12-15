@@ -33,8 +33,15 @@ when MEMORY_SYSTEM_SELF_TEST is defined.
 
     make test
 
-This builds memsys_test and runs it. Without the define, the file is
-a pure library with no main().
+This builds memsys_test and runs it. The self-test covers:
+- Arena allocation and alignment
+- FreeList allocation, splitting, coalescing
+- SlabAllocator per-size slabs
+- RingBuffer push/pop and overwrite
+- ObjectPool acquire/release
+- MemorySystem facade (allocateBytes, allocateSmall, logging)
+
+Without the define, the file is a pure library with no main().
 
 ## Using in Your Own Project
 
@@ -53,6 +60,12 @@ Compile with:
 This library is used by the vfs-memsys project as its allocator
 layer. The header vfs_memsys.hpp in that project includes
 MemorySystem.cpp from this repository.
+
+## Hardening
+
+- Arena: overflow-safe size checks, alignment validation, nothrow allocation
+- FreeList: overflow-safe split, double-free guard, boundary check
+- BlockHeader: static_assert on alignment
 
 ## Project Layout
 
