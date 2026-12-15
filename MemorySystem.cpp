@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <chrono>
 #include <sstream>
+#include <cassert>
 
 // ============================================================
 // SECTION 1: LOW-LEVEL UTILITIES
@@ -81,26 +82,35 @@ public:
     explicit Arena(std::size_t size) {
         m_size = size;
         // Allocate raw memory aligned to max_align_t.
+        // Use nothrow to return nullptr instead of throwing.
         m_data = static_cast<unsigned char*>(
-            ::operator new(size, std::align_val_t(DEFAULT_ALIGNMENT))
+            ::operator new(size, std::align_val_t(DEFAULT_ALIGNMENT), std::nothrow)
         );
+        if (m_data == nullptr) {
+            m_size = 0;
+            return;
+        }
         std::memset(m_data, 0, size);
     }
 
     ~Arena() {
-        ::operator delete(m_data, std::align_val_t(DEFAULT_ALIGNMENT));
+        if (m_data != nullptr) {
+            ::operator delete(m_data, std::align_val_t(DEFAULT_ALIGNMENT));
+        }
     }
 
     Arena(const Arena&) = delete;
     Arena& operator=(const Arena&) = delete;
 
     // Bump-allocate `size` bytes with the given alignment.
-    // Returns nullptr if the arena is exhausted.
+    // Returns nullptr if the arena is exhausted or alignment is invalid.
     void* allocate(std::size_t size, std::size_t alignment = DEFAULT_ALIGNMENT) {
-        // Align the current offset.
+        if (m_data == nullptr || m_size == 0) return nullptr;
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0) return nullptr;
+
         std::size_t aligned_offset = align_up(m_offset, alignment);
-        if (aligned_offset + size > m_size) {
-            return nullptr; // out of memory
+        if (aligned_offset > m_size || size > m_size - aligned_offset) {
+            return nullptr; // out of memory or overflow
         }
 
         void* ptr = m_data + aligned_offset;
@@ -114,6 +124,7 @@ public:
     }
 
     std::size_t size() const { return m_size; }
+    // Returns total allocated bytes including fragmentation overhead.
     std::size_t used() const { return m_offset; }
     std::size_t remaining() const { return m_size - m_offset; }
     unsigned char* data() { return m_data; }
@@ -134,6 +145,9 @@ struct BlockHeader {
     BlockHeader* next;       // Next block in the free list.
     BlockHeader* prev;       // Previous block (for coalescing).
 };
+
+static_assert(alignof(BlockHeader) <= DEFAULT_ALIGNMENT,
+              "BlockHeader alignment must not exceed arena alignment");
 
 // ------------------------------------------------------------
 // FreeList: first-fit allocator with coalescing.
@@ -166,7 +180,7 @@ private:
     // Split a block if there is enough room for a new header.
     void split(BlockHeader* block, std::size_t size) {
         const std::size_t min_split = sizeof(BlockHeader) + alignof(BlockHeader);
-        if (block->size < size + min_split) return;
+        if (size > block->size || block->size - size < min_split) return;
 
         // Create a new header after the allocated part.
         unsigned char* raw = reinterpret_cast<unsigned char*>(block);
@@ -203,27 +217,34 @@ private:
         }
     }
 
+    // Basic sanity: pointer is inside this arena and points to data.
+    bool owns(const void* ptr) const {
+        if (m_arena.data() == nullptr || ptr == nullptr) return false;
+        const unsigned char* p = static_cast<const unsigned char*>(ptr);
+        return p >= m_arena.data() && p < m_arena.data() + m_arena.size();
+    }
+
 public:
     explicit FreeList(Arena& arena) : m_arena(arena) {
-    // Carve the whole remaining arena into a single free block.
-    // The size of the block is computed BEFORE the bump pointer
-    // is advanced: once allocate() returns, the arena reports
-    // remaining() == 0.
-    const std::size_t available = m_arena.remaining();
-    if (available < sizeof(BlockHeader) + alignof(BlockHeader)) return;
+        // Carve the whole remaining arena into a single free block.
+        const std::size_t available = m_arena.remaining();
+        if (available < sizeof(BlockHeader) + alignof(BlockHeader)) return;
 
-    void* raw = m_arena.allocate(available);
-    if (raw == nullptr) return;
+        void* raw = m_arena.allocate(available);
+        if (raw == nullptr) return;
 
-    m_head = reinterpret_cast<BlockHeader*>(raw);
-    m_head->size = available - sizeof(BlockHeader);
-    m_head->isFree = true;
-    m_head->next = nullptr;
-    m_head->prev = nullptr;
-}
+        m_head = reinterpret_cast<BlockHeader*>(raw);
+        m_head->size = available - sizeof(BlockHeader);
+        m_head->isFree = true;
+        m_head->next = nullptr;
+        m_head->prev = nullptr;
+    }
+
+    bool valid() const { return m_head != nullptr; }
 
     // Allocate `size` bytes.
     void* allocate(std::size_t size) {
+        if (!valid()) return nullptr;
         size = align_block(size);
 
         BlockHeader* block = find_fit(size);
@@ -241,14 +262,17 @@ public:
 
     // Free a pointer previously returned by allocate().
     void deallocate(void* ptr) {
-        if (ptr == nullptr) return;
+        if (ptr == nullptr || !owns(ptr)) return;
 
         BlockHeader* block = reinterpret_cast<BlockHeader*>(
             reinterpret_cast<unsigned char*>(ptr) - sizeof(BlockHeader)
         );
 
+        // Guard against double free / invalid pointer.
+        if (block->isFree) return;
+
         block->isFree = true;
-        m_allocated -= block->size;
+        if (m_allocated >= block->size) m_allocated -= block->size;
         coalesce(block);
     }
 
@@ -327,6 +351,7 @@ public:
 
     // Allocate `size` bytes.
     void* allocate(std::size_t size) {
+        if (size == 0) return nullptr;
         std::size_t slabIndex = find_slab(size);
         if (slabIndex == NumSlabs) return nullptr;
 
@@ -342,7 +367,7 @@ public:
 
     // Free a pointer allocated by this allocator.
     void deallocate(void* ptr, std::size_t size) {
-        if (ptr == nullptr) return;
+        if (ptr == nullptr || size == 0) return;
 
         std::size_t slabIndex = find_slab(size);
         if (slabIndex == NumSlabs) return;
@@ -557,25 +582,13 @@ struct LogEntry {
 
 // ------------------------------------------------------------
 // MemorySystem: the unified facade.
-//
-// Template parameters:
-//   ObjectT    -- type stored in the ObjectPool
-//   ObjectN    -- capacity of the ObjectPool
-//   LogN       -- capacity of the log ring buffer
-//
-// The system owns:
-//   - One Arena for raw memory
-//   - One FreeList for variable-size allocations
-//   - One SlabAllocator for small fixed-size allocations
-//   - One ObjectPool for typed objects
-//   - One RingBuffer for logs
 // ------------------------------------------------------------
 template <typename ObjectT, std::size_t ObjectN = 64, std::size_t LogN = 128>
 class MemorySystem {
 private:
     Arena m_arena;
-    FreeList m_freeList;
     SlabAllocator<> m_slabAllocator;
+    FreeList m_freeList;
     ObjectPool<ObjectT, ObjectN> m_objectPool;
     RingBuffer<LogEntry, LogN> m_logBuffer;
 
@@ -583,19 +596,18 @@ private:
     std::size_t m_totalObjectsReleased = 0;
     std::size_t m_totalLogsWritten = 0;
 
-    // --------------------------------------------------------
-    // Internal logging helper.
-    // --------------------------------------------------------
     void log(LogLevel level, const std::string& message) {
         m_logBuffer.push(LogEntry(level, message));
         ++m_totalLogsWritten;
     }
 
 public:
-    explicit MemorySystem(std::size_t arenaSize = 1 << 20) // default: 1 MB
+    explicit MemorySystem(std::size_t arenaSize = 1 << 20)
         : m_arena(arenaSize)
-        , m_freeList(m_arena)
         , m_slabAllocator(m_arena)
+        , m_freeList(m_arena)
+        , m_objectPool()
+        , m_logBuffer()
     {
         log(LogLevel::Info, "MemorySystem initialized");
         log(LogLevel::Info, "Arena size: " + std::to_string(arenaSize) + " bytes");
@@ -609,9 +621,6 @@ public:
     MemorySystem(const MemorySystem&) = delete;
     MemorySystem& operator=(const MemorySystem&) = delete;
 
-    // --------------------------------------------------------
-    // Object management (high-level).
-    // --------------------------------------------------------
     template <typename... Args>
     typename ObjectPool<ObjectT, ObjectN>::Ptr acquireObject(Args&&... args) {
         ++m_totalObjectsAcquired;
@@ -627,9 +636,6 @@ public:
         return ptr;
     }
 
-    // --------------------------------------------------------
-    // Variable-size allocation (via FreeList).
-    // --------------------------------------------------------
     void* allocateBytes(std::size_t size) {
         void* ptr = m_freeList.allocate(size);
         if (ptr) {
@@ -645,9 +651,6 @@ public:
         log(LogLevel::Info, "Bytes deallocated");
     }
 
-    // --------------------------------------------------------
-    // Small fixed-size allocation (via SlabAllocator).
-    // --------------------------------------------------------
     void* allocateSmall(std::size_t size) {
         void* ptr = m_slabAllocator.allocate(size);
         if (ptr) {
@@ -662,9 +665,6 @@ public:
         m_slabAllocator.deallocate(ptr, size);
     }
 
-    // --------------------------------------------------------
-    // Logging.
-    // --------------------------------------------------------
     void logInfo(const std::string& msg)    { log(LogLevel::Info, msg);    }
     void logWarning(const std::string& msg) { log(LogLevel::Warning, msg); }
     void logError(const std::string& msg)   { log(LogLevel::Error, msg);   }
@@ -680,9 +680,6 @@ public:
         std::cout << "===============================\n";
     }
 
-    // --------------------------------------------------------
-    // Statistics.
-    // --------------------------------------------------------
     void printStats() const {
         std::cout << "\n=======================================|\n";
         std::cout << "|       MEMORY SYSTEM STATISTICS       |\n";
@@ -720,10 +717,9 @@ public:
         std::cout << "============================================\n";
     }
 
-    // Direct access to subsystems (advanced use).
     Arena& arena() { return m_arena; }
-    FreeList& freeList() { return m_freeList; }
     SlabAllocator<>& slabAllocator() { return m_slabAllocator; }
+    FreeList& freeList() { return m_freeList; }
     ObjectPool<ObjectT, ObjectN>& objectPool() { return m_objectPool; }
     RingBuffer<LogEntry, LogN>& logBuffer() { return m_logBuffer; }
 };
@@ -733,16 +729,6 @@ public:
 // ============================================================
 // SECTION 8: SELF-TEST (optional)
 // ============================================================
-//
-// This section is included only when compiled with -DMEMORY_SYSTEM_SELF_TEST.
-// Without the flag, this file is a pure library: no main, no side effects.
-//
-// With the flag:
-//   g++ -std=c++17 -O2 -DMEMORY_SYSTEM_SELF_TEST MemorySystem.cpp -o memsys_test
-//   ./memsys_test
-//
-// The test exercises the ObjectPool and the log buffer. It does not
-// touch FreeList or SlabAllocator, because those are still experimental.
 
 #ifdef MEMORY_SYSTEM_SELF_TEST
 
@@ -750,9 +736,6 @@ public:
 
 namespace memsys {
 
-// ------------------------------------------------------------
-// TestNote: a fixed-size record used by the self-test.
-// ------------------------------------------------------------
 struct TestNote {
     int  id;
     char title[64];
@@ -776,47 +759,137 @@ struct TestNote {
     }
 };
 
+void test_arena() {
+    std::cout << ">>> test_arena\n";
+    Arena a(256);
+    assert(a.size() == 256);
+    assert(a.used() == 0);
+    assert(a.remaining() == 256);
+
+    void* p1 = a.allocate(16);
+    assert(p1 != nullptr);
+    assert(a.used() >= 16);
+
+    void* p2 = a.allocate(32, 8);
+    assert(p2 != nullptr);
+
+    void* p3 = a.allocate(1024);
+    assert(p3 == nullptr);
+
+    // invalid alignment
+    void* p4 = a.allocate(8, 3);
+    assert(p4 == nullptr);
+
+    a.reset();
+    assert(a.used() == 0);
+    assert(a.remaining() == 256);
+}
+
+void test_freelist() {
+    std::cout << ">>> test_freelist\n";
+    Arena a(1024);
+    FreeList fl(a);
+    assert(fl.valid());
+
+    void* p1 = fl.allocate(64);
+    assert(p1 != nullptr);
+    void* p2 = fl.allocate(128);
+    assert(p2 != nullptr);
+    assert(fl.allocated() > 0);
+
+    fl.deallocate(p1);
+    fl.deallocate(p2);
+    assert(fl.allocated() == 0);
+
+    // reuse after free
+    void* p3 = fl.allocate(64);
+    assert(p3 != nullptr);
+    fl.deallocate(p3);
+}
+
+void test_slab() {
+    std::cout << ">>> test_slab\n";
+    Arena a(64 * 1024);
+    SlabAllocator<> sa(a);
+
+    void* p1 = sa.allocate(8);
+    assert(p1 != nullptr);
+    void* p2 = sa.allocate(16);
+    assert(p2 != nullptr);
+    assert(sa.totalAllocations() >= 2);
+
+    sa.deallocate(p1, 8);
+    sa.deallocate(p2, 16);
+    assert(sa.totalDeallocations() >= 2);
+}
+
+void test_ringbuffer() {
+    std::cout << ">>> test_ringbuffer\n";
+    RingBuffer<int, 4> rb;
+    assert(rb.empty());
+    assert(!rb.full());
+
+    rb.push(1);
+    rb.push(2);
+    rb.push(3);
+    rb.push(4);
+    assert(rb.full());
+    assert(rb.size() == 4);
+
+    rb.push(5); // overwrites oldest
+    assert(rb.size() == 4);
+    assert(rb.totalPushed() == 5);
+
+    auto v = rb.pop();
+    assert(v.has_value());
+    assert(*v == 2); // oldest remaining after overwrite
+}
+
+void test_objectpool() {
+    std::cout << ">>> test_objectpool\n";
+    ObjectPool<TestNote, 4> pool;
+    assert(pool.available() == 4);
+
+    auto n1 = pool.acquire(1, "A", "body");
+    auto n2 = pool.acquire(2, "B", "body");
+    assert(pool.inUse() == 2);
+
+    n1.reset();
+    assert(pool.inUse() == 1);
+
+    n2.reset();
+    assert(pool.inUse() == 0);
+}
+
+void test_memorysystem() {
+    std::cout << ">>> test_memorysystem\n";
+    MemorySystem<TestNote, 8, 16> sys(256 * 1024);
+
+    auto n1 = sys.acquireObject(1, "X", "body");
+    assert(n1 != nullptr);
+
+    void* bytes = sys.allocateBytes(128);
+    assert(bytes != nullptr);
+    sys.deallocateBytes(bytes);
+
+    void* small = sys.allocateSmall(16);
+    assert(small != nullptr);
+    sys.deallocateSmall(small, 16);
+
+    sys.logInfo("test log");
+}
+
 void runSelfTest() {
     std::cout << "=== MemorySystem self-test ===\n\n";
 
-    MemorySystem<TestNote, 16> sys(64 * 1024);
+    test_arena();
+    test_freelist();
+    test_slab();
+    test_ringbuffer();
+    test_objectpool();
+    test_memorysystem();
 
-    std::cout << "\n--- phase 1: three temporary notes ---\n";
-    {
-        auto n1 = sys.acquireObject(1, "First",  "Just testing the pool.");
-        auto n2 = sys.acquireObject(2, "Second", "Objects are 260 bytes each.");
-        auto n3 = sys.acquireObject(3, "Third",  "Three acquired at once.");
-
-        std::cout << "\n  printing:\n";
-        if (n1) n1->print();
-        if (n2) n2->print();
-        if (n3) n3->print();
-
-        std::cout << "\n  pool in use: " << sys.objectPool().inUse() << "\n";
-        std::cout << "  leaving scope...\n";
-    }
-
-    std::cout << "\n--- after phase 1 ---\n";
-    std::cout << "  pool in use: " << sys.objectPool().inUse() << "\n";
-    std::cout << "  pool available: " << sys.objectPool().available() << "\n";
-
-    std::cout << "\n--- phase 2: two longer-lived notes ---\n";
-    auto keeper1 = sys.acquireObject(10, "Keeper A", "Lives until end of main.");
-    auto keeper2 = sys.acquireObject(11, "Keeper B", "Also lives until end of main.");
-
-    std::cout << "\n  printing:\n";
-    if (keeper1) keeper1->print();
-    if (keeper2) keeper2->print();
-
-    std::cout << "\n  pool in use: " << sys.objectPool().inUse() << "\n";
-
-    std::cout << "\n--- stats ---\n";
-    sys.printStats();
-
-    std::cout << "\n--- logs ---\n";
-    sys.printLogs(20);
-
-    std::cout << "\n--- end of self-test: keepers go out of scope ---\n";
+    std::cout << "\n=== MemorySystem self-test: all tests passed ===\n";
 }
 
 } // namespace memsys
