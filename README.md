@@ -26,6 +26,21 @@ The system is designed for low-level control:
 - A C++17 compiler (g++ or clang++)
 - make (optional, for the Makefile)
 
+## Contracts and limitations
+
+- `FreeList::deallocate` accepts only pointers returned by `allocate()`;
+  interior or unrelated pointers are undefined behavior.
+- `SlabAllocator` guarantees alignment up to `alignof(void*)`;
+  for stricter alignment, use `Arena`/`FreeList` or align manually.
+- `SlabAllocator::deallocate` requires the same `size` that was passed
+  to `allocate`; a wrong size is undefined behavior.
+- `ObjectPool::release` accepts only pointers returned by `acquire()`;
+  an unrelated pointer is a no-op (not UB, but the error is silent).
+- `ObjectPool` `Ptr` must be destroyed before the pool; otherwise the
+  deleter calls `release()` on a destroyed pool (UB).
+- `RingBuffer::clear()` resets head, tail, and count; `totalPushed()`
+  is not reset.
+
 ## Self-test
 
 MemorySystem.cpp contains a built-in self-test that is compiled only

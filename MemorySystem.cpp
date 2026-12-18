@@ -139,7 +139,7 @@ public:
 // BlockHeader: metadata stored at the beginning of each block.
 // Used by the FreeList allocator.
 // ------------------------------------------------------------
-struct BlockHeader {
+struct alignas(DEFAULT_ALIGNMENT) BlockHeader {
     std::size_t size;        // Size of the data area (excluding header).
     bool isFree;             // True if the block is free.
     BlockHeader* next;       // Next block in the free list.
@@ -148,6 +148,9 @@ struct BlockHeader {
 
 static_assert(alignof(BlockHeader) <= DEFAULT_ALIGNMENT,
               "BlockHeader alignment must not exceed arena alignment");
+
+static_assert(sizeof(BlockHeader) % alignof(BlockHeader) == 0,
+              "BlockHeader size must be a multiple of its alignment");
 
 // ------------------------------------------------------------
 // FreeList: first-fit allocator with coalescing.
@@ -260,6 +263,8 @@ public:
         return reinterpret_cast<unsigned char*>(block) + sizeof(BlockHeader);
     }
 
+    // deallocate: ptr must be a pointer previously returned by allocate().
+    // Passing an interior pointer or an unrelated pointer is undefined behavior.
     // Free a pointer previously returned by allocate().
     void deallocate(void* ptr) {
         if (ptr == nullptr || !owns(ptr)) return;
@@ -272,7 +277,8 @@ public:
         if (block->isFree) return;
 
         block->isFree = true;
-        if (m_allocated >= block->size) m_allocated -= block->size;
+        assert(m_allocated >= block->size);
+        m_allocated -= block->size;
         coalesce(block);
     }
 
@@ -287,6 +293,8 @@ public:
 // ------------------------------------------------------------
 // SlabAllocator: multiple size classes for small allocations.
 // Each slab manages blocks of a fixed size.
+// Guarantees alignment up to alignof(void*).
+// For types with stricter alignment, use Arena/FreeList or align manually.
 // ------------------------------------------------------------
 template <std::size_t NumSlabs = 8, std::size_t BlocksPerSlab = 64>
 class SlabAllocator {
@@ -328,7 +336,12 @@ private:
         slab.memory = static_cast<unsigned char*>(
             m_arena.allocate(blockSize * BlocksPerSlab)
         );
-        if (slab.memory == nullptr) return;
+
+        if (slab.memory == nullptr) {
+            slab.totalBlocks = 0;
+            slab.freeCount = 0;
+            return;
+        }
 
         // Build the free list.
         slab.freeList = reinterpret_cast<FreeNode*>(slab.memory);
@@ -365,6 +378,9 @@ public:
         return reinterpret_cast<void*>(node);
     }
 
+    // deallocate: ptr must be a pointer previously returned by allocate()
+    // with the same size. Passing an unrelated pointer or a wrong size
+    // is undefined behavior.
     // Free a pointer allocated by this allocator.
     void deallocate(void* ptr, std::size_t size) {
         if (ptr == nullptr || size == 0) return;
@@ -393,6 +409,12 @@ public:
 // Returns std::unique_ptr with a custom deleter.
 // ------------------------------------------------------------
 template <typename T, std::size_t N>
+
+// ObjectPool contract:
+//  - release(ptr) accepts only pointers returned by acquire().
+//    An unrelated pointer is a no-op (not UB, but the error is silent).
+//  - Ptr returned by acquire() must be destroyed before the pool.
+//    Otherwise the deleter calls release() on a destroyed pool (UB).
 class ObjectPool {
 private:
     struct Block {
@@ -482,7 +504,10 @@ public:
 // Overwrites oldest elements when full.
 // ------------------------------------------------------------
 template <typename T, std::size_t N>
+
 class RingBuffer {
+    static_assert(N > 0, "RingBuffer capacity must be greater than zero");
+
 private:
     std::array<T, N> m_data;
     std::size_t m_head = 0;
@@ -518,6 +543,7 @@ public:
         return m_data[m_tail];
     }
 
+    // clear(): resets head, tail, and count. totalPushed() is not reset.
     void clear() {
         m_head = m_tail = m_count = 0;
     }
